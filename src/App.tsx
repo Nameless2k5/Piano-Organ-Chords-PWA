@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
+  Cloud,
   Download,
   Flame,
   GraduationCap,
   Music,
+  RefreshCw,
   Sliders,
   Wifi,
   WifiOff,
@@ -16,23 +18,31 @@ import { LessonWorkspace } from './components/LessonWorkspace';
 import { LevelRoadmap } from './components/LevelRoadmap';
 import { ProgressionLab } from './components/ProgressionLab';
 import { createSampleSrsCards, SrsReviewView } from './components/SrsReviewView';
+import { SyncModal } from './components/SyncModal';
 import type { LessonSpec } from './data/curriculum';
 import {
   addQuizResult,
+  clearSyncMeta,
   DEFAULT_PREFERENCES,
   deleteProgression,
   deleteSrsCard,
+  exportLocalSnapshot,
   getAllLessonProgress,
   getAllProgressions,
   getAllSrsCards,
   getPreferences,
   getStreakMeta,
+  getSyncMeta,
+  importMergedSnapshot,
   type LessonProgressRecord,
   type LessonStageId,
   saveLessonProgress,
   savePreferences,
   saveProgression,
   saveSrsCard,
+  saveSyncMeta,
+  type SyncMeta,
+  type SyncSnapshot,
   touchPracticeStreak,
   type UserPreferences,
 } from './storage/db';
@@ -44,6 +54,7 @@ import {
   type SrsCard,
   type StreakMeta,
 } from './storage/srs';
+import { createCloudSync, syncWithCloud } from './storage/sync';
 import type { ChordDefinition, Progression } from './theory/types';
 
 type TabId = 'roadmap' | 'dictionary' | 'srs' | 'lab';
@@ -71,17 +82,68 @@ export function App() {
   );
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
-  // Hydrate all state from IndexedDB on startup
+  const [syncMeta, setSyncMeta] = useState<SyncMeta>({ syncCode: null, lastSyncedAt: null });
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [dirtyVersion, setDirtyVersion] = useState(0);
+  const deletedSrsIdsRef = useRef(new Set<string>());
+  const deletedProgressionIdsRef = useRef(new Set<string>());
+
+  const applySnapshotToState = useCallback((snapshot: SyncSnapshot) => {
+    const pMap = new Map<string, LessonProgressRecord>();
+    snapshot.lessonProgress.forEach((rec) => pMap.set(rec.lessonId, rec));
+    setProgressMap(pMap);
+    setSrsCards(snapshot.srsCards);
+    setSavedProgressions(snapshot.progressions);
+    setStreak(snapshot.streak);
+    if (snapshot.preferences) {
+      setPrefs({ ...DEFAULT_PREFERENCES, ...snapshot.preferences });
+    }
+  }, []);
+
+  const performSync = useCallback(
+    async (codeOverride?: string) => {
+      const targetCode = codeOverride ?? syncMeta.syncCode;
+      if (!targetCode || !navigator.onLine) return;
+      setIsSyncing(true);
+      setSyncError(null);
+      try {
+        const local = await exportLocalSnapshot();
+        const deletedSrsIds = [...deletedSrsIdsRef.current];
+        const deletedProgressionIds = [...deletedProgressionIdsRef.current];
+        const res = await syncWithCloud(targetCode, local, {
+          deletedSrsIds,
+          deletedProgressionIds,
+        });
+        deletedSrsIdsRef.current.clear();
+        deletedProgressionIdsRef.current.clear();
+        await importMergedSnapshot(res.snapshot);
+        applySnapshotToState(res.snapshot);
+        const nextMeta: SyncMeta = { syncCode: res.syncCode, lastSyncedAt: res.updatedAt };
+        setSyncMeta(nextMeta);
+        await saveSyncMeta(nextMeta);
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Không thể đồng bộ lên Cloudflare D1.');
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applySnapshotToState, syncMeta.syncCode],
+  );
+
+  // Hydrate all state from IndexedDB on startup (and auto-sync if linked & online)
   useEffect(() => {
     let active = true;
     (async () => {
-      const [loadedPrefs, loadedProgress, loadedSrs, loadedProgs, loadedStreak] =
+      const [loadedPrefs, loadedProgress, loadedSrs, loadedProgs, loadedStreak, loadedSync] =
         await Promise.all([
           getPreferences(),
           getAllLessonProgress(),
           getAllSrsCards(),
           getAllProgressions(),
           getStreakMeta(),
+          getSyncMeta(),
         ]);
       if (!active) return;
       setPrefs(loadedPrefs);
@@ -91,15 +153,34 @@ export function App() {
       setSrsCards(loadedSrs);
       setSavedProgressions(loadedProgs);
       setStreak(loadedStreak);
+      setSyncMeta(loadedSync);
+
+      if (loadedSync.syncCode && navigator.onLine) {
+        void performSync(loadedSync.syncCode);
+      }
     })();
     return () => {
       active = false;
     };
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Debounced auto-sync when local data changes
+  useEffect(() => {
+    if (dirtyVersion === 0 || !syncMeta.syncCode || !isOnline) return;
+    const timer = window.setTimeout(() => {
+      void performSync();
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [dirtyVersion, isOnline, performSync, syncMeta.syncCode]);
 
   // Network status & PWA beforeinstallprompt listeners
   useEffect(() => {
-    const onOnline = () => setIsOnline(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      if (syncMeta.syncCode) {
+        void performSync(syncMeta.syncCode);
+      }
+    };
     const onOffline = () => setIsOnline(false);
     const onInstallPrompt = (e: Event) => {
       e.preventDefault();
@@ -114,7 +195,7 @@ export function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('beforeinstallprompt', onInstallPrompt);
     };
-  }, []);
+  }, [performSync, syncMeta.syncCode]);
 
   const updatePrefs = useCallback((patch: Partial<UserPreferences>) => {
     setPrefs((prev) => {
@@ -122,6 +203,7 @@ export function App() {
       void savePreferences(next);
       return next;
     });
+    setDirtyVersion((v) => v + 1);
   }, []);
 
   const audioConfig: AudioConfig = useMemo(
@@ -185,12 +267,16 @@ export function App() {
         return nextMap;
       });
 
-      void touchPracticeStreak().then((nextStreak) => setStreak(nextStreak));
+      void touchPracticeStreak().then((nextStreak) => {
+        setStreak(nextStreak);
+        setDirtyVersion((v) => v + 1);
+      });
     },
     [selectedLesson],
   );
 
   const handleRecordMistake = useCallback((chord: ChordDefinition) => {
+    deletedSrsIdsRef.current.delete(chord.chordId);
     setSrsCards((prev) => {
       const existing = prev.find((c) => c.chordId === chord.chordId);
       const updatedCard = recordChordMistake(existing, chord, Date.now());
@@ -200,37 +286,80 @@ export function App() {
       }
       return [updatedCard, ...prev];
     });
+    setDirtyVersion((v) => v + 1);
   }, []);
 
   const handleReviewSrsCard = useCallback((card: SrsCard, quality: 1 | 3 | 4 | 5) => {
     const updated = reviewSrsCard(card, quality, Date.now());
     setSrsCards((prev) => prev.map((c) => (c.chordId === card.chordId ? updated : c)));
     void saveSrsCard(updated);
-    void touchPracticeStreak().then((nextStreak) => setStreak(nextStreak));
+    void touchPracticeStreak().then((nextStreak) => {
+      setStreak(nextStreak);
+      setDirtyVersion((v) => v + 1);
+    });
   }, []);
 
   const handleRemoveSrsCard = useCallback((chordId: string) => {
+    deletedSrsIdsRef.current.add(chordId);
     setSrsCards((prev) => prev.filter((c) => c.chordId !== chordId));
     void deleteSrsCard(chordId);
+    setDirtyVersion((v) => v + 1);
   }, []);
 
   const handleSeedSrs = useCallback(() => {
     const samples = createSampleSrsCards().map((ch) => createSrsCard(ch, Date.now()));
+    samples.forEach((card) => deletedSrsIdsRef.current.delete(card.chordId));
     setSrsCards(samples);
     samples.forEach((card) => void saveSrsCard(card));
+    setDirtyVersion((v) => v + 1);
   }, []);
 
   const handleSaveProgression = useCallback((prog: Progression) => {
+    deletedProgressionIdsRef.current.delete(prog.id);
     setSavedProgressions((prev) => {
       const filtered = prev.filter((p) => p.id !== prog.id);
       return [prog, ...filtered];
     });
     void saveProgression(prog);
+    setDirtyVersion((v) => v + 1);
   }, []);
 
   const handleDeleteProgression = useCallback((id: string) => {
+    deletedProgressionIdsRef.current.add(id);
     setSavedProgressions((prev) => prev.filter((p) => p.id !== id));
     void deleteProgression(id);
+    setDirtyVersion((v) => v + 1);
+  }, []);
+
+  const handleCreateSyncCode = useCallback(async () => {
+    setIsSyncing(true);
+    setSyncError(null);
+    try {
+      const snapshot = await exportLocalSnapshot();
+      const res = await createCloudSync(snapshot);
+      deletedSrsIdsRef.current.clear();
+      deletedProgressionIdsRef.current.clear();
+      const nextMeta: SyncMeta = { syncCode: res.syncCode, lastSyncedAt: res.updatedAt };
+      setSyncMeta(nextMeta);
+      await saveSyncMeta(nextMeta);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Không thể tạo mã đồng bộ.');
+    } finally {
+      setIsSyncing(false);
+    }
+  }, []);
+
+  const handleLinkSyncCode = useCallback(
+    async (code: string) => {
+      await performSync(code);
+    },
+    [performSync],
+  );
+
+  const handleUnlinkSyncCode = useCallback(async () => {
+    await clearSyncMeta();
+    setSyncMeta({ syncCode: null, lastSyncedAt: null });
+    setSyncError(null);
   }, []);
 
   const handleSelectLesson = useCallback(
@@ -322,6 +451,31 @@ export function App() {
               {streak.currentStreak} ngày
             </span>
 
+            <button
+              type="button"
+              onClick={() => {
+                setSyncError(null);
+                setSyncModalOpen(true);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                syncMeta.syncCode
+                  ? 'border-teal-300 bg-teal-50 text-teal-800 hover:bg-teal-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+              title={
+                syncMeta.syncCode
+                  ? `Đang đồng bộ D1 (${syncMeta.syncCode})`
+                  : 'Đồng bộ tiến trình lên Cloudflare D1 bằng mã Sync Code'
+              }
+            >
+              {isSyncing ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-teal-700" />
+              ) : (
+                <Cloud className="h-3.5 w-3.5 text-teal-700" />
+              )}
+              <span>{syncMeta.syncCode ? syncMeta.syncCode : 'Đồng bộ'}</span>
+            </button>
+
             <span
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
                 isOnline
@@ -383,6 +537,7 @@ export function App() {
                   accuracy: Math.round((score / Math.max(1, total)) * 100),
                   timestamp: Date.now(),
                 });
+                setDirtyVersion((v) => v + 1);
               }}
               onBack={() => setSelectedLesson(null)}
             />
@@ -444,6 +599,25 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Sync Modal (Cloudflare D1 via Sync Code) */}
+      <SyncModal
+        isOpen={syncModalOpen}
+        isOnline={isOnline}
+        syncMeta={syncMeta}
+        isSyncing={isSyncing}
+        syncError={syncError}
+        stats={{
+          lessonsCompleted: progressMap.size,
+          srsCardsCount: srsCards.length,
+          progressionsCount: savedProgressions.length,
+        }}
+        onClose={() => setSyncModalOpen(false)}
+        onCreateCode={handleCreateSyncCode}
+        onLinkCode={handleLinkSyncCode}
+        onSyncNow={() => performSync()}
+        onUnlink={handleUnlinkSyncCode}
+      />
 
       {/* Mobile Bottom Navigation */}
       <nav

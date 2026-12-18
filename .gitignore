@@ -1,8 +1,12 @@
 node_modules/
 dist/
+worker/dist/
+*.tsbuildinfo
 .vercel/
 .env
 .env.*
 *.log
 .DS_Store
 coverage/
+
+.vercel

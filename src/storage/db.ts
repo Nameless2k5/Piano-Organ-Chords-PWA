@@ -231,3 +231,118 @@ export async function savePreferences(prefs: UserPreferences): Promise<void> {
   if (!db) return;
   await db.put('meta', prefs, 'preferences');
 }
+
+export interface SyncMeta {
+  syncCode: string | null;
+  lastSyncedAt: number | null;
+}
+
+export interface SyncSnapshot {
+  lessonProgress: LessonProgressRecord[];
+  srsCards: SrsCard[];
+  progressions: Progression[];
+  quizResults: QuizResultRecord[];
+  streak: StreakMeta;
+  preferences?: UserPreferences;
+}
+
+export async function getSyncMeta(): Promise<SyncMeta> {
+  const db = await getDb();
+  const raw = db ? await db.get('meta', 'sync') : memMeta.get('sync');
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Partial<SyncMeta>;
+    return {
+      syncCode: typeof obj.syncCode === 'string' ? obj.syncCode : null,
+      lastSyncedAt: typeof obj.lastSyncedAt === 'number' ? obj.lastSyncedAt : null,
+    };
+  }
+  return { syncCode: null, lastSyncedAt: null };
+}
+
+export async function saveSyncMeta(meta: SyncMeta): Promise<void> {
+  memMeta.set('sync', meta);
+  const db = await getDb();
+  if (!db) return;
+  await db.put('meta', meta, 'sync');
+}
+
+export async function clearSyncMeta(): Promise<void> {
+  await saveSyncMeta({ syncCode: null, lastSyncedAt: null });
+}
+
+export async function exportLocalSnapshot(): Promise<SyncSnapshot> {
+  const [lessonProgress, srsCards, progressions, quizResults, streak, preferences] =
+    await Promise.all([
+      getAllLessonProgress(),
+      getAllSrsCards(),
+      getAllProgressions(),
+      getRecentQuizResults(50),
+      getStreakMeta(),
+      getPreferences(),
+    ]);
+
+  return {
+    lessonProgress,
+    srsCards,
+    progressions,
+    quizResults,
+    streak,
+    preferences,
+  };
+}
+
+export async function importMergedSnapshot(snapshot: SyncSnapshot): Promise<void> {
+  for (const item of snapshot.lessonProgress) {
+    memLessonProgress.set(item.lessonId, item);
+  }
+  memSrsCards.clear();
+  for (const card of snapshot.srsCards) {
+    memSrsCards.set(card.chordId, card);
+  }
+  memProgressions.clear();
+  for (const prog of snapshot.progressions) {
+    memProgressions.set(prog.id, prog);
+  }
+  memMeta.set('streak', snapshot.streak);
+  if (snapshot.preferences) {
+    memMeta.set('preferences', { ...DEFAULT_PREFERENCES, ...snapshot.preferences });
+  }
+
+  const db = await getDb();
+  if (!db) return;
+
+  const tx = db.transaction(
+    ['lessonProgress', 'srsCards', 'progressions', 'quizResults', 'meta'],
+    'readwrite',
+  );
+  await tx.objectStore('lessonProgress').clear();
+  for (const item of snapshot.lessonProgress) {
+    await tx.objectStore('lessonProgress').put(item);
+  }
+
+  await tx.objectStore('srsCards').clear();
+  for (const card of snapshot.srsCards) {
+    await tx.objectStore('srsCards').put(card);
+  }
+
+  await tx.objectStore('progressions').clear();
+  for (const prog of snapshot.progressions) {
+    await tx.objectStore('progressions').put(prog);
+  }
+
+  await tx.objectStore('quizResults').clear();
+  for (const quiz of snapshot.quizResults) {
+    const { id: _ignored, ...rest } = quiz;
+    await tx.objectStore('quizResults').add(rest);
+  }
+
+  await tx.objectStore('meta').put(snapshot.streak, 'streak');
+  if (snapshot.preferences) {
+    await tx
+      .objectStore('meta')
+      .put({ ...DEFAULT_PREFERENCES, ...snapshot.preferences }, 'preferences');
+  }
+
+  await tx.done;
+}
+
